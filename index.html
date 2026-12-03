@@ -112,11 +112,8 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
 
 .stage { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--stage); touch-action: none; cursor: grab; user-select: none; }
 .stage.drag { cursor: grabbing; }
-.view { position: absolute; inset: 0; overflow: hidden; }
-.sheet { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: #fff; outline: 1px solid rgba(0, 0, 0, .18); }
-.sheet canvas { display: block; }
-#detail { position: absolute; left: 0; top: 0; pointer-events: none; transform-origin: 0 0; }
-.night .view { filter: invert(.92) hue-rotate(180deg); }
+#view { position: absolute; left: 0; top: 0; display: block; }
+.night #view { filter: invert(.92) hue-rotate(180deg); }
 #marks { position: absolute; inset: 0; pointer-events: none; }
 .m { position: absolute; border-radius: 50%; border: 2px solid var(--hit); box-sizing: border-box; transform: translate(-50%, -50%); opacity: .75; }
 .m.on { border-width: 3px; opacity: 1; box-shadow: 0 0 0 4px color-mix(in srgb, var(--hit) 30%, transparent); }
@@ -173,10 +170,7 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
   </header>
   <nav class="chips" id="chips" aria-label="ฟีดเดอร์" hidden></nav>
   <main class="stage" id="stage">
-    <div class="view" id="view">
-      <div class="sheet" id="sheet"><canvas id="base"></canvas></div>
-      <canvas id="detail" hidden></canvas>
-    </div>
+    <canvas id="view"></canvas>
     <div id="marks"></div>
     <div class="hint">ลากเพื่อเลื่อน · ล้อเมาส์หรือสองนิ้วเพื่อซูม · ดับเบิลคลิกเพื่อขยาย</div>
     <div class="status" id="status"><span>กำลังเปิดแบบ…</span></div>
@@ -187,7 +181,7 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
 <script src="drawing-data.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const stage = $('stage'), sheet = $('sheet'), base = $('base'), detail = $('detail'), marksEl = $('marks'), q = $('q'), resultsEl = $('results');
+const stage = $('stage'), view = $('view'), marksEl = $('marks'), q = $('q'), resultsEl = $('results');
 const CODE = /^([A-Z]{3}\d{2})V([A-Z])-\d{3}$/;
 const KIND = { S: 'สวิตช์ตัดตอน', F: 'ฟิวส์', R: 'รีโคลสเซอร์', C: 'คาปาซิเตอร์', B: 'เบรกเกอร์' };
 const MAX_Z = 16;
@@ -203,8 +197,11 @@ let page = null, W = 0, H = 0, baseRes = 1;
 let z = 1, tx = 0, ty = 0, minZ = 0.05;
 let items = [], hits = [], active = -1, sel = -1, chipOn = '';
 let task = null, detailTimer = 0, renderSeq = 0;
-// view (z, tx, ty) the sharp detail canvas was rendered for; it is moved/scaled with CSS while panning or pinching
-let dz = 1, dtx = 0, dty = 0;
+// The drawing is painted into ONE screen-sized canvas (#view). Nothing huge is ever scaled with CSS:
+// iOS Safari reloads the tab when a giant zoomed layer pushes it over its memory limit.
+// base: whole sheet at low resolution (fallback while moving) · det: last sharp render of the screen · off: render target
+const base = document.createElement('canvas'), det = document.createElement('canvas'), off = document.createElement('canvas');
+let hasDet = false, dz = 1, dtx = 0, dty = 0, dsw = 0, dsh = 0, vdpr = 1;
 
 // Thai text from the PDF stores sara am as nikhahit + sara aa; fold both forms together
 const norm = s => s.replace(/ํา/g, 'ำ').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -224,7 +221,7 @@ async function load(data, label) {
     page = await doc.getPage(1);
     const vp = page.getViewport({ scale: 1 });
     W = vp.width; H = vp.height;
-    detail.hidden = true;
+    hasDet = false;
     await renderBase();
     await indexText(vp);
     $('meta').textContent = `${label} · ${doc.numPages} หน้า · ${items.filter(i => i.code).length} อุปกรณ์ที่อ่านได้`;
@@ -239,8 +236,6 @@ async function renderBase() {
   baseRes = Math.min(3, Math.sqrt(BASE_PX / (W * H)));
   const vp = page.getViewport({ scale: baseRes });
   base.width = Math.floor(vp.width); base.height = Math.floor(vp.height);
-  base.style.width = W + 'px'; base.style.height = H + 'px';
-  sheet.style.width = W + 'px'; sheet.style.height = H + 'px';
   await page.render({ canvasContext: base.getContext('2d'), viewport: vp }).promise;
 }
 
@@ -288,18 +283,40 @@ function apply() {
   const { sw, sh } = stageSize();
   tx = clamp(tx, 60 - W * z, sw - 60);
   ty = clamp(ty, 60 - H * z, sh - 60);
-  sheet.style.transform = `translate(${tx}px,${ty}px) scale(${z})`;
   $('zpct').textContent = Math.round(z * 100) + '%';
   placeMarks();
-  placeDetail();
+  draw();
   if (task) { task.cancel(); task = null; }
   scheduleDetail();
 }
-// Keep the sharp layer on screen and move it with the drawing, instead of hiding it and flashing the blurry base
-function placeDetail() {
-  if (detail.hidden) return;
-  const k = z / dz;
-  detail.style.transform = `translate(${tx - dtx * k}px,${ty - dty * k}px) scale(${k})`;
+function draw() {
+  const { sw, sh } = stageSize();
+  if (!sw || !sh) return;
+  vdpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(DETAIL_PX / (sw * sh)));
+  const vw = Math.ceil(sw * vdpr), vh = Math.ceil(sh * vdpr);
+  if (view.width !== vw || view.height !== vh) { view.width = vw; view.height = vh; }
+  view.style.width = sw + 'px'; view.style.height = sh + 'px';
+  const ctx = view.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, vw, vh);
+  if (!W) return;
+  ctx.setTransform(vdpr, 0, 0, vdpr, 0, 0);
+  // only the part of the sheet that is on screen
+  const x0 = Math.max(0, tx), y0 = Math.max(0, ty), x1 = Math.min(sw, tx + W * z), y1 = Math.min(sh, ty + H * z);
+  if (x1 <= x0 || y1 <= y0) return;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  const bs = base.width / W;
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(base, (x0 - tx) / z * bs, (y0 - ty) / z * bs, (x1 - x0) / z * bs, (y1 - y0) / z * bs, x0, y0, x1 - x0, y1 - y0);
+  // last sharp render, moved/scaled to follow the gesture instead of flashing the blurry base
+  if (hasDet) {
+    const k = z / dz;
+    ctx.drawImage(det, 0, 0, det.width, det.height, tx - dtx * k, ty - dty * k, dsw * k, dsh * k);
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,.18)';
+  ctx.lineWidth = 1 / vdpr;
+  ctx.strokeRect(tx, ty, W * z, H * z);
 }
 function scheduleDetail() {
   clearTimeout(detailTimer);
@@ -341,13 +358,12 @@ function fitWidth() {
 }
 function zoomBy(k) { const { sw, sh } = stageSize(); const nz = clamp(z * k, minZ, MAX_Z); animateTo(nz, sw / 2 - (sw / 2 - tx) * nz / z, sh / 2 - (sh / 2 - ty) * nz / z); }
 
-// One reusable offscreen buffer: creating a new canvas per render leaks memory on iOS until the tab is killed
-const off = document.createElement('canvas');
+// Reusable offscreen buffers: creating a new canvas per render leaks memory on iOS until the tab is killed
 async function renderDetail() {
   if (!page || pts.size) return;
   const { sw, sh } = stageSize();
   const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(DETAIL_PX / (sw * sh)));
-  if (z * dpr <= baseRes * 1.05) { detail.hidden = true; return; }
+  if (z * dpr <= baseRes * 1.05) { if (hasDet) { hasDet = false; draw(); } return; }
   const seq = ++renderSeq;
   const rz = z, rtx = tx, rty = ty;
   const ow = Math.ceil(sw * dpr), oh = Math.ceil(sh * dpr);
@@ -363,14 +379,13 @@ async function renderDetail() {
   try { await t.promise; } catch (e) { return; }
   if (seq !== renderSeq || task !== t) return;
   task = null;
-  if (detail.width !== ow || detail.height !== oh) { detail.width = ow; detail.height = oh; }
-  detail.style.width = sw + 'px'; detail.style.height = sh + 'px';
-  const dctx = detail.getContext('2d');
+  if (det.width !== ow || det.height !== oh) { det.width = ow; det.height = oh; }
+  const dctx = det.getContext('2d');
   dctx.clearRect(0, 0, ow, oh);
   dctx.drawImage(off, 0, 0);
-  dz = rz; dtx = rtx; dty = rty;
-  detail.hidden = false;
-  placeDetail();
+  dz = rz; dtx = rtx; dty = rty; dsw = ow / dpr; dsh = oh / dpr;
+  hasDet = true;
+  draw();
 }
 
 // ---------- pointer: drag to pan, two fingers to zoom ----------
